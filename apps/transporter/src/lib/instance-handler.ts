@@ -1,51 +1,76 @@
-import { createStorage, type StorageValue } from "unstorage";
-import memoryDriver from "unstorage/drivers/memory";
+import { destr } from "destr";
 
 import { influxWriter, toLineProtocol } from "~/clients/influxdb";
 import { parseEvccTopic } from "~/lib/evcc-topic-parser";
 import { type FailedTopicLogger } from "~/lib/failed-topic-logger";
 
-const storage = createStorage();
-storage.mount("cache", memoryDriver());
-storage.mount("collect", memoryDriver());
-
-/** Store an incoming MQTT message for later processing. */
-export function collectMessage(topic: string, message: string): Promise<void> {
-  // replace colons in freeform text to avoid problems with unstorage
-  topic = topic.replaceAll(":", "_colonreplacement_");
-  return storage.setItem(`collect/${topic}`, message);
+interface WrittenValue {
+  value: unknown;
+  lastWrite: number;
 }
 
-/** Diff collected messages against cache and write changes to InfluxDB. */
-export async function handleInstanceUpdate(
+/** Raw messages received since the instance's last `updated`, keyed by instance-relative topic. */
+const pendingByInstance = new Map<string, Map<string, string>>();
+/** Last value written to InfluxDB per instance-relative topic. */
+const writtenByInstance = new Map<string, Map<string, WrittenValue>>();
+
+/** Store an incoming MQTT message until the instance's next `updated`. `topic` is relative to `evcc/<instanceId>/`. */
+export function collectMessage(
+  instanceId: string,
+  topic: string,
+  message: string,
+): void {
+  let pending = pendingByInstance.get(instanceId);
+  if (!pending) {
+    pending = new Map();
+    pendingByInstance.set(instanceId, pending);
+  }
+  pending.set(topic, message);
+}
+
+/**
+ * Write changed values to InfluxDB, plus every known value of the instance
+ * that has not been written for `rewriteUnchangedAfterMs`.
+ *
+ * evcc only publishes a topic when its value changes, so without the rewrite
+ * a static value (e.g. a configured current limit) appears in InfluxDB only
+ * once and is missing from any time window that starts later.
+ */
+export function handleInstanceUpdate(
   instanceId: string,
   timestamp: string,
   failedTopicLogger: FailedTopicLogger,
-  tooOldMilliseconds: number,
-): Promise<void> {
-  const seenItems = await storage
-    .getItems(await storage.getKeys(`collect/evcc/${instanceId}`))
-    .then((items) => items.sort((a, b) => a.key.localeCompare(b.key)));
+  rewriteUnchangedAfterMs: number,
+  now = Date.now(),
+): void {
+  const pending =
+    pendingByInstance.get(instanceId) ?? new Map<string, string>();
+  pendingByInstance.delete(instanceId);
 
-  const itemsToWrite: { key: string; value: StorageValue }[] = [];
+  let written = writtenByInstance.get(instanceId);
+  if (!written) {
+    written = new Map();
+    writtenByInstance.set(instanceId, written);
+  }
 
-  for (const item of seenItems) {
-    const cacheKey = item.key.replace("collect:", "cache:");
-    const previousValue = await storage.getItem(cacheKey);
-    const lastWriteTimestamp = (await storage.getMeta(cacheKey))?.lastWrite;
+  const isDue = (entry: WrittenValue) =>
+    now - entry.lastWrite > rewriteUnchangedAfterMs;
+  const itemsToWrite: { topic: string; value: unknown }[] = [];
 
-    const valueChanged = previousValue !== item.value;
-    const lastWriteTooOld =
-      lastWriteTimestamp &&
-      typeof lastWriteTimestamp === "number" &&
-      Date.now() - lastWriteTimestamp > tooOldMilliseconds;
+  for (const [topic, message] of pending) {
+    const value = destr(message);
+    const previous = written.get(topic);
+    if (previous && previous.value === value && !isDue(previous)) continue;
 
-    if (valueChanged || lastWriteTooOld) {
-      itemsToWrite.push({ key: item.key, value: item.value });
+    written.set(topic, { value, lastWrite: now });
+    itemsToWrite.push({ topic, value });
+  }
 
-      await storage.setItem(cacheKey, item.value);
-      await storage.setMeta(cacheKey, { lastWrite: Date.now() });
-    }
+  for (const [topic, entry] of written) {
+    if (pending.has(topic) || !isDue(entry)) continue;
+
+    entry.lastWrite = now;
+    itemsToWrite.push({ topic, value: entry.value });
   }
 
   appendToInfluxBuffer({
@@ -54,8 +79,6 @@ export async function handleInstanceUpdate(
     timestamp,
     failedTopicLogger,
   });
-
-  await Promise.all(seenItems.map((item) => storage.remove(item.key)));
 }
 
 export function appendToInfluxBuffer({
@@ -65,7 +88,7 @@ export function appendToInfluxBuffer({
   failedTopicLogger,
 }: {
   instanceId: string;
-  items: { key: string; value: StorageValue }[];
+  items: { topic: string; value: unknown }[];
   timestamp: string;
   failedTopicLogger: FailedTopicLogger;
 }) {
@@ -73,12 +96,7 @@ export function appendToInfluxBuffer({
 
   let parseFailures = 0;
   const lines = items
-    .map((item) => {
-      const topic = item.key
-        .replace(`collect:evcc:${instanceId}:`, "")
-        .replaceAll(":", "/")
-        // replace colons back in
-        .replaceAll("_colonreplacement_", ":");
+    .map(({ topic, value }) => {
       const metric = parseEvccTopic(topic);
       if (!metric) {
         parseFailures++;
@@ -87,20 +105,15 @@ export function appendToInfluxBuffer({
       }
 
       if (
-        item.value === null ||
-        item.value === undefined ||
-        (typeof item.value === "number" && isNaN(item.value)) ||
-        (typeof item.value === "string" && item.value.trim() === "")
+        value === null ||
+        value === undefined ||
+        (typeof value === "number" && isNaN(value)) ||
+        (typeof value === "string" && value.trim() === "")
       ) {
         return null;
       }
 
-      return toLineProtocol({
-        metric,
-        value: item.value,
-        instanceId,
-        timestamp,
-      });
+      return toLineProtocol({ metric, value, instanceId, timestamp });
     })
     .filter((line): line is string => line !== null);
 

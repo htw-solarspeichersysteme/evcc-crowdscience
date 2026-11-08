@@ -6,7 +6,7 @@ import { healthcheckResponse } from "~/lib/health";
 import { collectMessage, handleInstanceUpdate } from "~/lib/instance-handler";
 import { InstanceValidator } from "~/lib/instance-validator";
 
-const TOO_OLD_MILLISECONDS = 1000 * 60 * 10;
+const REWRITE_UNCHANGED_AFTER_MS = 1000 * 60 * 60;
 const FILTER_INSTANCE_IDS = Bun.env.FILTER_INSTANCE_IDS !== "false";
 const UPDATE_DELAY_MS = 1000;
 
@@ -35,30 +35,33 @@ mqttClient.on("connect", () => {
 });
 
 mqttClient.subscribe("evcc/#");
-mqttClient.on("message", async (topic, rawMessage, packet) => {
+mqttClient.on("message", (topic, rawMessage, packet) => {
   try {
     const message = rawMessage.toString();
     if (filterTopic(topic) || packet.retain) return;
 
-    const instanceId = topic.split("/")[1];
-    if (!instanceId) return;
+    const [, instanceId, ...rest] = topic.split("/");
+    if (!instanceId || rest.length === 0) return;
     if (!instanceValidator.isValid(instanceId)) return;
 
-    await collectMessage(topic, message);
+    const instanceTopic = rest.join("/");
+    collectMessage(instanceId, instanceTopic, message);
 
-    if (topic.endsWith("/updated")) {
+    if (instanceTopic === "updated") {
       setTimeout(() => {
-        handleInstanceUpdate(
-          instanceId,
-          message,
-          failedTopicLogger,
-          TOO_OLD_MILLISECONDS,
-        ).catch((error) => {
+        try {
+          handleInstanceUpdate(
+            instanceId,
+            message,
+            failedTopicLogger,
+            REWRITE_UNCHANGED_AFTER_MS,
+          );
+        } catch (error) {
           console.error(
             `[instance-update] failed for ${instanceId}:`,
             error instanceof Error ? error.message : error,
           );
-        });
+        }
       }, UPDATE_DELAY_MS);
     }
   } catch (error) {

@@ -1,5 +1,4 @@
 import ky, { HTTPError } from "ky";
-import type { StorageValue } from "unstorage";
 
 import type { Metric } from "~/lib/topic-parser";
 
@@ -180,7 +179,7 @@ export function toLineProtocol({
   timestamp,
 }: {
   metric: Metric;
-  value?: StorageValue;
+  value?: unknown;
   instanceId: string;
   timestamp: string;
 }): string | null {
@@ -204,7 +203,7 @@ export function toLineProtocol({
 
   if (field) {
     const valueString =
-      typeof value === "string" ? `"${value}"` : value?.toString();
+      typeof value === "string" ? `"${value}"` : String(value);
     line += ` ${field}=${valueString}`;
   }
 
