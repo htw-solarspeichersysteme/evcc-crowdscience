@@ -12,12 +12,15 @@ interface WrittenValue {
 const pendingByInstance = new Map<string, Map<string, string>>();
 /** Last message written to InfluxDB per instance-relative topic. */
 const writtenByInstance = new Map<string, Map<string, WrittenValue>>();
+/** Time of the instance's last `updated`, or of its first message if it has not sent one yet. */
+const lastActivityByInstance = new Map<string, number>();
 
 /** Store an incoming MQTT message until the instance's next `updated`. `topic` is relative to `evcc/<instanceId>/`. */
 export function collectMessage(
   instanceId: string,
   topic: string,
   message: string,
+  now = Date.now(),
 ): void {
   let pending = pendingByInstance.get(instanceId);
   if (!pending) {
@@ -25,6 +28,25 @@ export function collectMessage(
     pendingByInstance.set(instanceId, pending);
   }
   pending.set(topic, message);
+  if (!lastActivityByInstance.has(instanceId)) {
+    lastActivityByInstance.set(instanceId, now);
+  }
+}
+
+/** Drop all state of instances without an `updated` for `maxIdleMs`. Returns the number of instances dropped. */
+export function forgetInactiveInstances(
+  maxIdleMs: number,
+  now = Date.now(),
+): number {
+  let forgotten = 0;
+  for (const [instanceId, lastActivity] of lastActivityByInstance) {
+    if (now - lastActivity <= maxIdleMs) continue;
+    lastActivityByInstance.delete(instanceId);
+    pendingByInstance.delete(instanceId);
+    writtenByInstance.delete(instanceId);
+    forgotten++;
+  }
+  return forgotten;
 }
 
 /**
@@ -45,6 +67,7 @@ export function handleInstanceUpdate(
   const pending =
     pendingByInstance.get(instanceId) ?? new Map<string, string>();
   pendingByInstance.delete(instanceId);
+  lastActivityByInstance.set(instanceId, now);
 
   let written = writtenByInstance.get(instanceId);
   if (!written) {

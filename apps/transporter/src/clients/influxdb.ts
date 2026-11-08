@@ -22,6 +22,8 @@ export interface InfluxWriterStatus {
   bufferedLines: number;
   lastSuccessfulWriteAt: number | null;
   lastError: string | null;
+  /** When the current run of failed writes started, null while writes succeed. */
+  failingSince: number | null;
   droppedLines: number;
   rejectedLines: number;
 }
@@ -51,6 +53,7 @@ export class InfluxWriter {
   private droppedSinceLastLog = 0;
   private lastSuccessfulWriteAt: number | null = null;
   private lastError: string | null = null;
+  private failingSince: number | null = null;
   private droppedLines = 0;
   private rejectedLines = 0;
 
@@ -123,6 +126,7 @@ export class InfluxWriter {
       bufferedLines: this.buffer.length,
       lastSuccessfulWriteAt: this.lastSuccessfulWriteAt,
       lastError: this.lastError,
+      failingSince: this.failingSince,
       droppedLines: this.droppedLines,
       rejectedLines: this.rejectedLines,
     };
@@ -136,6 +140,7 @@ export class InfluxWriter {
         this.retryDelayMs = 0;
         this.lastSuccessfulWriteAt = Date.now();
         this.lastError = null;
+        this.failingSince = null;
         console.log(
           `[influx-batch] flushed ${batch.length} lines (buffer: ${this.buffer.length})`,
         );
@@ -150,6 +155,7 @@ export class InfluxWriter {
         this.retryAt =
           Date.now() + Math.max(this.retryDelayMs, retryAfterMs ?? 0);
         this.lastError = error instanceof Error ? error.message : String(error);
+        this.failingSince ??= Date.now();
         console.error(
           `[influx-batch] write failed, retrying in ${this.retryAt - Date.now()} ms (buffer: ${this.buffer.length}): ${this.lastError}`,
         );

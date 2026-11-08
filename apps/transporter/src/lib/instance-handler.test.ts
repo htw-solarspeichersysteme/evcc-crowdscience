@@ -5,6 +5,7 @@ import { type FailedTopicLogger } from "./failed-topic-logger";
 import {
   appendToInfluxBuffer,
   collectMessage,
+  forgetInactiveInstances,
   handleInstanceUpdate,
 } from "./instance-handler";
 
@@ -169,5 +170,25 @@ describe("handleInstanceUpdate", () => {
     update("100", START);
 
     expect(fieldLines("soc")).toHaveLength(1);
+  });
+
+  test("should forget an instance after it has been inactive", () => {
+    collectMessage(instanceId, "loadpoints/1/minCurrent", "6", START);
+    update("100", START);
+
+    expect(forgetInactiveInstances(7 * 24 * HOUR, START + 1)).toBe(0);
+    forgetInactiveInstances(7 * 24 * HOUR, START + 8 * 24 * HOUR);
+    written = [];
+    update("3700", START + 8 * 24 * HOUR + 1);
+
+    expect(fieldLines("minCurrent")).toEqual([]);
+  });
+
+  test("should forget messages of an instance that never sends updated", () => {
+    collectMessage(instanceId, "loadpoints/1/minCurrent", "6", START);
+    forgetInactiveInstances(7 * 24 * HOUR, START + 8 * 24 * HOUR);
+    update("100", START + 8 * 24 * HOUR);
+
+    expect(fieldLines("minCurrent")).toEqual([]);
   });
 });
