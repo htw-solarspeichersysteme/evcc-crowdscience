@@ -15,9 +15,19 @@ export function filterTopic(topic: string): boolean {
     "site/sponsor/",
     "site/tariffs/",
     "site/authProviders/",
+    // remote access status, including names of the user's devices
+    "site/remote/",
+    "site/ocppforwarder/",
+    "site/messagingEvents/",
+    "site/deviceColors",
+    "site/optimizerChargingStrategies/",
   ];
   const topicSuffix = topic.replace(/^evcc\/[^/]+\//, "");
-  if (configPrefixes.some((prefix) => topicSuffix.startsWith(prefix))) return true;
+  if (configPrefixes.some((prefix) => topicSuffix.startsWith(prefix)))
+    return true;
+
+  // commands sent to evcc, not state published by it
+  if (topicSuffix.endsWith("/set")) return true;
 
   // Filter invalid substrings
   const invalidSubstrings = [

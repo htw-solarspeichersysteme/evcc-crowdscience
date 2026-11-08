@@ -107,6 +107,18 @@ const parserConfigs: TopicParsingConfig[] = [
     mustHash: ["componentId"],
   },
 
+  // consumers and aux meters
+  {
+    topic: "site/consumers/+/+",
+    interpretation: "_/measurement/componentId/field",
+    mustHash: ["componentId"],
+  },
+  {
+    topic: "site/aux/+/+",
+    interpretation: "_/measurement/componentId/field",
+    mustHash: ["componentId"],
+  },
+
   // vehicles
   {
     topic: "vehicles",

@@ -93,6 +93,34 @@ describe("filterTopic", () => {
     });
   });
 
+  describe("filters private and control topics", () => {
+    const id = "019a4a4f-474e-7000-95fa-abe87e05a515";
+
+    test("should filter remote access topics", () => {
+      expect(filterTopic(`evcc/${id}/site/remote/status/lastSeen/iPhone`)).toBe(
+        true,
+      );
+      expect(filterTopic(`evcc/${id}/site/remote/status/uRL`)).toBe(true);
+    });
+
+    test("should filter messaging, ocpp forwarder and color topics", () => {
+      expect(
+        filterTopic(`evcc/${id}/site/messagingEvents/suggestion/msg`),
+      ).toBe(true);
+      expect(filterTopic(`evcc/${id}/site/ocppforwarder/status`)).toBe(true);
+      expect(filterTopic(`evcc/${id}/site/deviceColors`)).toBe(true);
+    });
+
+    test("should filter commands sent to evcc", () => {
+      expect(filterTopic(`evcc/${id}/loadpoints/1/mode/set`)).toBe(true);
+      expect(filterTopic(`evcc/${id}/loadpoints/1/limitSoc/set`)).toBe(true);
+    });
+
+    test("should not filter topics that only contain 'set'", () => {
+      expect(filterTopic(`evcc/${id}/loadpoints/1/setupComplete`)).toBe(false);
+    });
+  });
+
   describe("returns false for valid topics", () => {
     test("allows loadpoints topics", () => {
       expect(
