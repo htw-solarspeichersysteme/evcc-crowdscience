@@ -172,6 +172,11 @@ export class InfluxWriter {
   }
 }
 
+const escapeMeasurement = (s: string) => s.replace(/([\\, ])/g, "\\$1");
+const escapeKey = (s: string) => s.replace(/([\\,= ])/g, "\\$1");
+const escapeString = (s: string) => s.replace(/(["\\])/g, "\\$1");
+
+/** Build one line of line protocol, or null if the value cannot be stored. */
 export function toLineProtocol({
   metric,
   value,
@@ -179,37 +184,29 @@ export function toLineProtocol({
   timestamp,
 }: {
   metric: Metric;
-  value?: unknown;
+  value: unknown;
   instanceId: string;
   timestamp: string;
 }): string | null {
-  // Arrays and plain objects cannot be represented as line protocol field values
-  if (typeof value === "object" && value !== null) {
-    console.warn(
-      `[influx-batch] dropping line due to invalid value type: ${typeof value} (${JSON.stringify(metric)} ${JSON.stringify(value)})`,
-    );
+  let fieldValue: string;
+  if (typeof value === "string") {
+    fieldValue = `"${escapeString(value)}"`;
+  } else if (typeof value === "number" && Number.isFinite(value)) {
+    fieldValue = String(value);
+  } else if (typeof value === "boolean") {
+    fieldValue = String(value);
+  } else {
     return null;
   }
+  if (!metric.measurement || !metric.field) return null;
 
-  let line = `${metric.measurement},instance=${instanceId}`;
-  const field = metric.field;
-
-  for (const [key, value] of Object.entries(metric.tags)) {
-    if (key === "field" || key === "value") {
-      continue;
-    }
-    line += `,${key}=${value}`;
+  let line = `${escapeMeasurement(metric.measurement)},instance=${escapeKey(instanceId)}`;
+  for (const [key, tagValue] of Object.entries(metric.tags)) {
+    if (key === "field" || key === "value" || tagValue === "") continue;
+    line += `,${escapeKey(key)}=${escapeKey(tagValue)}`;
   }
 
-  if (field) {
-    const valueString =
-      typeof value === "string" ? `"${value}"` : String(value);
-    line += ` ${field}=${valueString}`;
-  }
-
-  line += ` ${timestamp}`;
-
-  return line;
+  return `${line} ${escapeKey(metric.field)}=${fieldValue} ${timestamp}`;
 }
 
 export const influxWriter = new InfluxWriter(

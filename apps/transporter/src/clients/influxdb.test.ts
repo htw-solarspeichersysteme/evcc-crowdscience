@@ -212,22 +212,71 @@ describe("toLineProtocol", () => {
     });
   });
 
-  describe("undefined value handling", () => {
-    test("includes measurement without field value when value is undefined", () => {
-      const metric = {
-        measurement: "site",
-        field: "battery",
-        tags: {},
-      };
+  describe("values that cannot be stored", () => {
+    const metric = { measurement: "site", field: "battery", tags: {} };
+
+    test("should return null for undefined, null and non-finite numbers", () => {
+      for (const value of [undefined, null, NaN, Infinity, -Infinity]) {
+        expect(
+          toLineProtocol({ metric, value, instanceId: "i", timestamp: "1" }),
+        ).toBeNull();
+      }
+    });
+
+    test("should return null without a field name", () => {
+      expect(
+        toLineProtocol({
+          metric: { measurement: "site", field: "", tags: {} },
+          value: 1,
+          instanceId: "i",
+          timestamp: "1",
+        }),
+      ).toBeNull();
+    });
+  });
+
+  describe("escaping", () => {
+    test("should escape quotes and backslashes in string values", () => {
       const result = toLineProtocol({
-        metric,
-        value: undefined,
-        instanceId: "019f547a-re3b6-7000-b65b-0347fa593d64",
-        timestamp: "1762170321",
+        metric: { measurement: "vehicles", field: "name", tags: {} },
+        value: 'my "car" C:\\',
+        instanceId: "i",
+        timestamp: "1",
       });
 
-      expect(result).toContain("site,instance=");
-      expect(result).toContain("1762170321");
+      expect(result).toBe('vehicles,instance=i name="my \\"car\\" C:\\\\" 1');
+    });
+
+    test("should escape spaces, commas and equals signs in keys and tags", () => {
+      const result = toLineProtocol({
+        metric: {
+          measurement: "my site,x",
+          field: "a b",
+          tags: { period: "this year=1" },
+        },
+        value: 1,
+        instanceId: "i",
+        timestamp: "1",
+      });
+
+      expect(result).toBe(
+        "my\\ site\\,x,instance=i,period=this\\ year\\=1 a\\ b=1 1",
+      );
+    });
+
+    test("should skip empty tag values", () => {
+      const result = toLineProtocol({
+        metric: {
+          measurement: "pv",
+          field: "power",
+          tags: { componentId: "" },
+        },
+        value: 1,
+        instanceId: "i",
+        timestamp: "1",
+      });
+
+      expect(result).toBe("pv,instance=i power=1 1");
     });
   });
 

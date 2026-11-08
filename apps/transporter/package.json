@@ -17,7 +17,6 @@
     "typescript": "^6.0.3"
   },
   "dependencies": {
-    "destr": "^2.0.5",
     "ky": "^1.14.3",
     "mqtt": "^5.16.1"
   }

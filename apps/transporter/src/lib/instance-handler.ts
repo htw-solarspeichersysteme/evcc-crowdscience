@@ -1,17 +1,16 @@
-import { destr } from "destr";
-
 import { influxWriter, toLineProtocol } from "~/clients/influxdb";
+import { decodeValue } from "~/lib/decode-value";
 import { parseEvccTopic } from "~/lib/evcc-topic-parser";
 import { type FailedTopicLogger } from "~/lib/failed-topic-logger";
 
 interface WrittenValue {
-  value: unknown;
+  message: string;
   lastWrite: number;
 }
 
 /** Raw messages received since the instance's last `updated`, keyed by instance-relative topic. */
 const pendingByInstance = new Map<string, Map<string, string>>();
-/** Last value written to InfluxDB per instance-relative topic. */
+/** Last message written to InfluxDB per instance-relative topic. */
 const writtenByInstance = new Map<string, Map<string, WrittenValue>>();
 
 /** Store an incoming MQTT message until the instance's next `updated`. `topic` is relative to `evcc/<instanceId>/`. */
@@ -55,22 +54,21 @@ export function handleInstanceUpdate(
 
   const isDue = (entry: WrittenValue) =>
     now - entry.lastWrite > rewriteUnchangedAfterMs;
-  const itemsToWrite: { topic: string; value: unknown }[] = [];
+  const itemsToWrite: { topic: string; message: string }[] = [];
 
   for (const [topic, message] of pending) {
-    const value = destr(message);
     const previous = written.get(topic);
-    if (previous && previous.value === value && !isDue(previous)) continue;
+    if (previous?.message === message && !isDue(previous)) continue;
 
-    written.set(topic, { value, lastWrite: now });
-    itemsToWrite.push({ topic, value });
+    written.set(topic, { message, lastWrite: now });
+    itemsToWrite.push({ topic, message });
   }
 
   for (const [topic, entry] of written) {
     if (pending.has(topic) || !isDue(entry)) continue;
 
     entry.lastWrite = now;
-    itemsToWrite.push({ topic, value: entry.value });
+    itemsToWrite.push({ topic, message: entry.message });
   }
 
   appendToInfluxBuffer({
@@ -88,7 +86,7 @@ export function appendToInfluxBuffer({
   failedTopicLogger,
 }: {
   instanceId: string;
-  items: { topic: string; value: unknown }[];
+  items: { topic: string; message: string }[];
   timestamp: string;
   failedTopicLogger: FailedTopicLogger;
 }) {
@@ -96,7 +94,7 @@ export function appendToInfluxBuffer({
 
   let parseFailures = 0;
   const lines = items
-    .map(({ topic, value }) => {
+    .map(({ topic, message }) => {
       const metric = parseEvccTopic(topic);
       if (!metric) {
         parseFailures++;
@@ -104,14 +102,8 @@ export function appendToInfluxBuffer({
         return null;
       }
 
-      if (
-        value === null ||
-        value === undefined ||
-        (typeof value === "number" && isNaN(value)) ||
-        (typeof value === "string" && value.trim() === "")
-      ) {
-        return null;
-      }
+      const value = decodeValue(metric.field, message);
+      if (value === null) return null;
 
       return toLineProtocol({ metric, value, instanceId, timestamp });
     })

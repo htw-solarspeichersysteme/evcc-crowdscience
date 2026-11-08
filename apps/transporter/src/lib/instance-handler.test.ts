@@ -23,7 +23,7 @@ describe("appendToInfluxBuffer", () => {
 
     appendToInfluxBuffer({
       instanceId: "test-instance",
-      items: [{ topic: "site/grid/power", value: 0 }],
+      items: [{ topic: "site/grid/power", message: "0" }],
       timestamp: "1234567890",
       failedTopicLogger: noopLogger,
     });
@@ -34,15 +34,16 @@ describe("appendToInfluxBuffer", () => {
     ]);
   });
 
-  test("still skips nullish values", () => {
+  test("should skip values that cannot be stored", () => {
     const addLines = mock(() => undefined);
     influxWriter.addLines = addLines;
 
     appendToInfluxBuffer({
       instanceId: "test-instance",
       items: [
-        { topic: "site/grid/power", value: null },
-        { topic: "site/grid/power", value: undefined },
+        { topic: "site/grid/power", message: "null" },
+        { topic: "site/grid/power", message: "" },
+        { topic: "site/grid/power", message: "NaN" },
       ],
       timestamp: "1234567890",
       failedTopicLogger: noopLogger,
@@ -58,7 +59,7 @@ describe("appendToInfluxBuffer", () => {
 
     appendToInfluxBuffer({
       instanceId: "test-instance",
-      items: [{ topic: "unknown/topic", value: 1 }],
+      items: [{ topic: "unknown/topic", message: "1" }],
       timestamp: "1234567890",
       failedTopicLogger: { log } as unknown as FailedTopicLogger,
     });
