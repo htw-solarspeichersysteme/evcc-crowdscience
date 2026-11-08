@@ -1,16 +1,6 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
-import { HTTPError } from "ky";
+import { describe, expect, mock, test } from "bun:test";
 
 import { InfluxWriter, toLineProtocol } from "./influxdb";
-
-function createHTTPError(status: number, body = "{}") {
-  return new HTTPError(
-    new Response(body, { status }),
-    new Request("http://localhost:8086"),
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    {} as any,
-  );
-}
 
 describe("toLineProtocol", () => {
   describe("basic line protocol generation", () => {
@@ -352,208 +342,198 @@ describe("toLineProtocol", () => {
   });
 });
 
-describe("InfluxWriter batching", () => {
-  function createWriter(options?: {
-    flushIntervalMs?: number;
-    flushThreshold?: number;
-  }) {
-    const writer = new InfluxWriter(
-      "http://localhost:8086",
-      "test-token",
-      "test-org",
-      "test-bucket",
-      {
-        // disable periodic flush by default so tests are deterministic
-        flushIntervalMs: options?.flushIntervalMs ?? 999_999,
-        flushThreshold: options?.flushThreshold ?? 1000,
-      },
-    );
-    // mock the HTTP write method
-    writer.write = mock(() => Promise.resolve(""));
-    return writer;
+describe("InfluxWriter", () => {
+  type Send = (body: string) => Promise<Response>;
+
+  function createWriter(
+    send: Send,
+    options?: {
+      flushThreshold?: number;
+      maxBatchLines?: number;
+      maxBufferedLines?: number;
+    },
+  ) {
+    const writer = new InfluxWriter("http://localhost:8086", "t", "o", "b", {
+      // no periodic flush, so tests are deterministic
+      flushIntervalMs: 1_000_000,
+      flushThreshold: 1_000_000,
+      ...options,
+    });
+    const sendMock = mock(send);
+    writer.send = sendMock;
+    return { writer, sendMock };
   }
 
-  afterEach(() => {
-    // nothing shared, each test creates its own writer
-  });
+  const ok = () => Promise.resolve(new Response(null, { status: 204 }));
+  const status = (code: number, body = "{}") =>
+    Promise.resolve(new Response(body, { status: code }));
+  const sentLines = (sendMock: { mock: { calls: [string][] } }) =>
+    sendMock.mock.calls.map(([body]) => body.trimEnd().split("\n"));
 
-  test("addLines buffers lines without flushing", () => {
-    const writer = createWriter();
-    writer.addLines(["line1", "line2"]);
-    expect(writer.bufferedLineCount).toBe(2);
-    expect(writer.write).not.toHaveBeenCalled();
-    writer.dispose();
-  });
+  test("should buffer lines until flushed", async () => {
+    const { writer, sendMock } = createWriter(ok);
+    writer.addLines(["a", "b"]);
+    expect(sendMock).not.toHaveBeenCalled();
 
-  test("flush sends all buffered lines and clears buffer", async () => {
-    const writer = createWriter();
-    writer.addLines(["line1", "line2", "line3"]);
+    await writer.flush();
 
-    const flushed = await writer.flush();
-
-    expect(flushed).toBe(3);
+    expect(sendMock).toHaveBeenCalledWith("a\nb\n");
     expect(writer.bufferedLineCount).toBe(0);
-    expect(writer.write).toHaveBeenCalledTimes(1);
-    expect(writer.write).toHaveBeenCalledWith("line1\nline2\nline3\n");
-    writer.dispose();
+    await writer.close(0);
   });
 
-  test("flush returns 0 when buffer is empty", async () => {
-    const writer = createWriter();
-    const flushed = await writer.flush();
+  test("should flush when the threshold is reached", async () => {
+    const { writer, sendMock } = createWriter(ok, { flushThreshold: 2 });
+    writer.addLines(["a", "b"]);
+    await writer.flush();
 
-    expect(flushed).toBe(0);
-    expect(writer.write).not.toHaveBeenCalled();
-    writer.dispose();
-  });
-
-  test("addLines triggers flush when threshold is reached", async () => {
-    const writer = createWriter({ flushThreshold: 3 });
-    writer.addLines(["line1", "line2", "line3"]);
-
-    // flush is async fire-and-forget, give it a tick to complete
-    await new Promise((r) => setTimeout(r, 10));
-
-    expect(writer.write).toHaveBeenCalledTimes(1);
+    expect(sendMock).toHaveBeenCalledTimes(1);
     expect(writer.bufferedLineCount).toBe(0);
-    writer.dispose();
+    await writer.close(0);
   });
 
-  test("addLines does not flush when below threshold", () => {
-    const writer = createWriter({ flushThreshold: 5 });
-    writer.addLines(["line1", "line2"]);
+  test("should write in batches of at most maxBatchLines", async () => {
+    const { writer, sendMock } = createWriter(ok, { maxBatchLines: 2 });
+    writer.addLines(["a", "b", "c", "d", "e"]);
+    await writer.flush();
 
-    expect(writer.write).not.toHaveBeenCalled();
-    expect(writer.bufferedLineCount).toBe(2);
-    writer.dispose();
+    expect(sentLines(sendMock)).toEqual([["a", "b"], ["c", "d"], ["e"]]);
+    await writer.close(0);
   });
 
-  test("failed flush restores lines to buffer for retry", async () => {
-    const writer = createWriter();
-    writer.write = mock(() => Promise.reject(new Error("network error")));
-
-    writer.addLines(["line1", "line2"]);
-
-    await expect(writer.flush()).rejects.toThrow("network error");
-    expect(writer.bufferedLineCount).toBe(2);
-    writer.dispose();
-  });
-
-  test("failed flush drops lines on 4xx error (bad data, no retry)", async () => {
-    const writer = createWriter();
-    writer.write = mock(() =>
-      Promise.reject(
-        createHTTPError(
-          400,
-          '{"code":"invalid","message":"bad line protocol"}',
-        ),
-      ),
+  test("should run only one write at a time", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const { writer } = createWriter(
+      async () => {
+        maxInFlight = Math.max(maxInFlight, ++inFlight);
+        await Bun.sleep(5);
+        inFlight--;
+        return new Response(null, { status: 204 });
+      },
+      { flushThreshold: 1, maxBatchLines: 1 },
     );
 
-    writer.addLines(["line1", "line2"]);
+    for (let i = 0; i < 10; i++) writer.addLines([`line${i}`]);
+    await writer.flush();
 
-    const flushed = await writer.flush(); // should not throw for 4xx
-    expect(flushed).toBe(0);
-    expect(writer.bufferedLineCount).toBe(0); // lines were dropped, not re-buffered
-    writer.dispose();
+    expect(maxInFlight).toBe(1);
+    expect(writer.bufferedLineCount).toBe(0);
+    await writer.close(0);
   });
 
-  test("failed flush re-buffers lines on 5xx error", async () => {
-    const writer = createWriter();
-    writer.write = mock(() =>
-      Promise.reject(createHTTPError(503, '{"code":"unavailable"}')),
+  test("should drop only the rejected line when InfluxDB returns 400", async () => {
+    const { writer, sendMock } = createWriter((body) =>
+      body.includes("bad") ? status(400) : ok(),
     );
+    writer.addLines(["a", "b", "bad", "c"]);
+    await writer.flush();
 
-    writer.addLines(["line1", "line2"]);
-
-    await expect(writer.flush()).rejects.toThrow();
-    expect(writer.bufferedLineCount).toBe(2); // lines preserved for retry
-    writer.dispose();
+    const written = sentLines(sendMock)
+      .filter((lines) => !lines.includes("bad"))
+      .flat();
+    expect(written.sort()).toEqual(["a", "b", "c"]);
+    expect(writer.status.rejectedLines).toBe(1);
+    expect(writer.bufferedLineCount).toBe(0);
+    await writer.close(0);
   });
 
-  test("failed flush preserves order when new lines were added", async () => {
-    const writer = createWriter();
-    let callCount = 0;
-    writer.write = mock(() => {
-      callCount++;
-      if (callCount === 1) return Promise.reject(new Error("fail"));
-      return Promise.resolve("");
+  test("should not retry a partial write (422)", async () => {
+    const { writer, sendMock } = createWriter(() => status(422));
+    writer.addLines(["a", "b"]);
+    await writer.flush();
+
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(writer.bufferedLineCount).toBe(0);
+    await writer.close(0);
+  });
+
+  for (const code of [401, 403, 404, 429, 500, 503]) {
+    test(`should keep the lines for a retry when InfluxDB returns ${code}`, async () => {
+      const { writer } = createWriter(() => status(code));
+      writer.addLines(["a", "b"]);
+      await writer.flush();
+
+      expect(writer.bufferedLineCount).toBe(2);
+      expect(writer.status.lastError).toContain(String(code));
+      await writer.close(0);
     });
+  }
 
-    writer.addLines(["line1", "line2"]);
-    await expect(writer.flush()).rejects.toThrow("fail");
+  test("should keep the lines for a retry on a network error", async () => {
+    const { writer } = createWriter(() =>
+      Promise.reject(new Error("connection refused")),
+    );
+    writer.addLines(["a", "b"]);
+    await writer.flush();
 
-    // add more lines after the failure
-    writer.addLines(["line3"]);
+    expect(writer.bufferedLineCount).toBe(2);
+    await writer.close(0);
+  });
+
+  test("should keep the original order after a failed write", async () => {
+    let fail = true;
+    const { writer, sendMock } = createWriter(
+      () => (fail ? status(503) : ok()),
+      { maxBatchLines: 2 },
+    );
+    writer.addLines(["a", "b", "c"]);
+    await writer.flush();
+    writer.addLines(["d"]);
+    fail = false;
+    await writer.close(Date.now() + 5_000);
+
+    expect(sentLines(sendMock).slice(1).flat()).toEqual(["a", "b", "c", "d"]);
+  });
+
+  test("should wait for the backoff before retrying", async () => {
+    const { writer, sendMock } = createWriter(() => status(503));
+    writer.addLines(["a"]);
+    await writer.flush();
+    await writer.flush();
+
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    await writer.close(0);
+  });
+
+  test("should drop the oldest lines when the buffer is full", async () => {
+    const { writer } = createWriter(ok, { maxBufferedLines: 3 });
+    writer.addLines(["a", "b", "c", "d", "e"]);
+
     expect(writer.bufferedLineCount).toBe(3);
-
-    // second flush should include the original lines first
-    const flushed = await writer.flush();
-    expect(flushed).toBe(3);
-    expect(writer.write).toHaveBeenLastCalledWith("line1\nline2\nline3\n");
-    writer.dispose();
+    expect(writer.status.droppedLines).toBe(2);
+    await writer.close(0);
   });
 
-  test("periodic flush fires on interval", async () => {
-    const writer = createWriter({ flushIntervalMs: 50 });
-    writer.addLines(["line1"]);
+  test("should handle more lines than fit in a function call", async () => {
+    const { writer } = createWriter(ok, { flushThreshold: 3_000_000 });
+    writer.addLines(Array.from({ length: 2_000_000 }, () => "x"));
 
-    await new Promise((r) => setTimeout(r, 100));
+    expect(writer.bufferedLineCount).toBe(1_000_000);
+    await writer.close(0);
+  });
 
-    expect(writer.write).toHaveBeenCalled();
+  test("close should retry until the buffer is empty", async () => {
+    let attempts = 0;
+    const { writer } = createWriter(() =>
+      ++attempts < 3 ? status(503) : ok(),
+    );
+    writer.addLines(["a"]);
+
+    await writer.close(Date.now() + 10_000);
+
+    expect(attempts).toBe(3);
     expect(writer.bufferedLineCount).toBe(0);
-    writer.dispose();
   });
 
-  test("threshold flush resets the 10-second timer", async () => {
-    // interval = 80ms; threshold = 2 lines
-    // at t=30ms we push 2 lines → threshold flush fires and resets the timer
-    // the periodic timer would have fired at t=80ms without the reset
-    // after reset it should fire at t=30ms + 80ms = t=110ms, not t=80ms
-    const writer = createWriter({ flushIntervalMs: 80, flushThreshold: 2 });
+  test("close should give up at the deadline", async () => {
+    const { writer } = createWriter(() => status(503));
+    writer.addLines(["a"]);
 
-    // wait 30ms, then trigger a threshold flush
-    await new Promise((r) => setTimeout(r, 30));
-    writer.addLines(["line1", "line2"]);
+    const start = Date.now();
+    await writer.close(start + 300);
 
-    // give the threshold flush a tick to complete and reschedule
-    await new Promise((r) => setTimeout(r, 10));
-    expect(writer.write).toHaveBeenCalledTimes(1);
-
-    // at t=80ms the old timer would have fired; verify it did NOT fire again
-    await new Promise((r) => setTimeout(r, 45)); // now ~85ms total
-    expect(writer.write).toHaveBeenCalledTimes(1); // still just the one threshold flush
-
-    writer.dispose();
-  });
-
-  test("periodic flush does not send if buffer is empty", async () => {
-    const writer = createWriter({ flushIntervalMs: 50 });
-
-    await new Promise((r) => setTimeout(r, 100));
-
-    expect(writer.write).not.toHaveBeenCalled();
-    writer.dispose();
-  });
-
-  test("dispose stops periodic flush", async () => {
-    const writer = createWriter({ flushIntervalMs: 50 });
-    writer.addLines(["line1"]);
-    writer.dispose();
-
-    await new Promise((r) => setTimeout(r, 100));
-
-    expect(writer.write).not.toHaveBeenCalled();
+    expect(Date.now() - start).toBeLessThan(1_000);
     expect(writer.bufferedLineCount).toBe(1);
-  });
-
-  test("multiple addLines calls accumulate in buffer", () => {
-    const writer = createWriter();
-    writer.addLines(["line1"]);
-    writer.addLines(["line2", "line3"]);
-    writer.addLines(["line4"]);
-
-    expect(writer.bufferedLineCount).toBe(4);
-    writer.dispose();
   });
 });

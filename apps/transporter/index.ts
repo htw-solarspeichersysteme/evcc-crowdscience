@@ -77,19 +77,7 @@ async function shutdown(signal: string) {
   console.log(`[shutdown] received ${signal}, shutting down gracefully...`);
 
   await healthServer.stop(true);
-  influxWriter.dispose();
-
-  try {
-    const flushed = await influxWriter.flush();
-    if (flushed > 0) {
-      console.log(`[shutdown] flushed ${flushed} buffered lines to InfluxDB`);
-    }
-  } catch (error) {
-    console.error(
-      "[shutdown] failed to flush InfluxDB buffer:",
-      error instanceof Error ? error.message : error,
-    );
-  }
+  await influxWriter.close(Date.now() + 4000);
 
   mqttClient.end(false, () => {
     console.log("[shutdown] mqtt disconnected");
