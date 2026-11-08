@@ -43,11 +43,11 @@ Home Assistant (Mosquitto add-on):
 
 Mapping line:
 
-`topic # out 0 evcc/ evcc/<evcc-crowdscience-id>/`
+`topic # out 1 evcc/ evcc/<evcc-crowdscience-id>/`
 
 - `#`: all subtopics
 - `out`: local -> remote only
-- `1`: QoS 0
+- `1`: QoS 1, the bridge resends a message until the remote broker acknowledges it
 - Prefix rewrite: replace `evcc/` with `evcc/<evcc-crowdscience-id>/`
 
 Example:
