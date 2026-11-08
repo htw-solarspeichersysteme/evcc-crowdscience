@@ -224,8 +224,9 @@ export class InfluxWriter {
   }
 }
 
-const escapeMeasurement = (s: string) => s.replace(/([\\, ])/g, "\\$1");
-const escapeKey = (s: string) => s.replace(/([\\,= ])/g, "\\$1");
+// InfluxDB keeps backslashes in names and tags literally, so only string field values escape them
+const escapeMeasurement = (s: string) => s.replace(/([, ])/g, "\\$1");
+const escapeKey = (s: string) => s.replace(/([,= ])/g, "\\$1");
 const escapeString = (s: string) => s.replace(/(["\\])/g, "\\$1");
 
 /** Build one line of line protocol, or null if the value cannot be stored. */
