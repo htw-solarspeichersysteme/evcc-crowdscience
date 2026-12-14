@@ -1,4 +1,3 @@
-import { sqliteDb } from "~/db/client";
 import { internalOrpcClient } from "../orpc/internalClient";
 import { baker } from "./baker";
 import {
@@ -18,11 +17,12 @@ baker.add({
   persist: true,
 });
 
+// Stagger hourly InfluxDB jobs away from :00 (Coolify's hourly scheduler and
+// quarter-hour healthchecks) and from each other so they don't pile onto InfluxDB.
 baker.add({
   name: "enrich-instances-stats",
-  cron: "@hourly",
+  cron: "0 7 * * * *",
   start: true,
-  immediate: true,
   overrunProtection: true,
   callback: enrichInstancesStats,
   persist: true,
@@ -30,19 +30,13 @@ baker.add({
 
 baker.add({
   name: "extract-sessions",
-  cron: "@hourly",
-  // immediate: true,
+  cron: "0 23 * * * *",
   start: true,
   overrunProtection: true,
   callback: async () => {
-    const allInstances = await sqliteDb.query.instances.findMany({
-      columns: { id: true },
+    await internalOrpcClient.jobs.extractAndSaveSessions({
+      incremental: true,
     });
-    const instanceIds = allInstances.map((i) => i.id);
-    console.log(
-      `[jobs] Extracting sessions for ${instanceIds.length} instance(s)`,
-    );
-    await internalOrpcClient.jobs.extractAndSaveSessions({ instanceIds });
   },
   persist: true,
 });

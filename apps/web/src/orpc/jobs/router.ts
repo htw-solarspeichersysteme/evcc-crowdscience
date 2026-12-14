@@ -1,9 +1,13 @@
 import { format, subDays } from "date-fns";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, gt, gte, inArray, isNull, or } from "drizzle-orm";
 import * as z from "zod";
 
 import { sqliteDb } from "~/db/client";
 import { extractedLoadingSessions, instances } from "~/db/schema";
+import {
+  computeExtractionStartTime,
+  FULL_EXTRACTION_LOOKBACK_DAYS,
+} from "~/jobs/helpers";
 import { generateSessionRangeHash } from "../loadingSessions/helpers";
 import { loadingSessionsRouter } from "../loadingSessions/router";
 import type { ExtractedSessionRange } from "../loadingSessions/types";
@@ -16,6 +20,13 @@ const extractSessionsInputSchema = z
       .optional()
       .describe(
         "Optional array of instance IDs to process. If not provided, processes all instances.",
+      ),
+    incremental: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe(
+        "When true, only processes instances with new data since their last extraction and scans from 2 days before lastExtractedDataAt.",
       ),
   })
   .meta({
@@ -37,18 +48,35 @@ export const jobsRouter = {
     .input(extractSessionsInputSchema)
     .output(z.void().describe("No return value - job completes asynchronously"))
     .handler(async ({ input }) => {
-      const instanceIds = (
-        await sqliteDb.query.instances.findMany({
-          columns: { id: true },
-          where: input.instanceIds && inArray(instances.id, input.instanceIds),
-        })
-      ).map((i) => i.id);
+      const runStartedAt = new Date();
+      const activeCutoff = subDays(runStartedAt, FULL_EXTRACTION_LOOKBACK_DAYS);
+
+      const conditions = [isNull(instances.deletedAt)];
+      if (input.instanceIds) {
+        conditions.push(inArray(instances.id, input.instanceIds));
+      }
+      if (input.incremental) {
+        conditions.push(gte(instances.lastReceivedDataAt, activeCutoff));
+        conditions.push(
+          or(
+            isNull(instances.lastExtractedDataAt),
+            gt(instances.lastReceivedDataAt, instances.lastExtractedDataAt),
+          )!,
+        );
+      }
+
+      const targetInstances = await sqliteDb.query.instances.findMany({
+        columns: { id: true, lastExtractedDataAt: true },
+        where: and(...conditions),
+      });
 
       console.log(
-        `[jobs] Extracting sessions for ${instanceIds.length} instance(s)`,
+        `[jobs] Extracting sessions for ${targetInstances.length} instance(s)` +
+          (input.incremental ? " (incremental)" : ""),
       );
 
-      for (const instanceId of instanceIds) {
+      for (const instance of targetInstances) {
+        const instanceId = instance.id;
         const savedRanges =
           await sqliteDb.query.extractedLoadingSessions.findMany({
             columns: { sessionRangeHash: true },
@@ -58,12 +86,18 @@ export const jobsRouter = {
           savedRanges.map((r) => r.sessionRangeHash),
         );
 
+        const startTime = computeExtractionStartTime(
+          instance.lastExtractedDataAt,
+          runStartedAt,
+          input.incremental,
+        );
+
         const extractedRanges =
           await loadingSessionsRouter.extractSessionRanges({
             instanceId,
             timeRange: {
-              start: subDays(new Date(), 30).getTime(),
-              end: new Date().getTime(),
+              start: startTime.getTime(),
+              end: runStartedAt.getTime(),
             },
           });
 
@@ -96,6 +130,11 @@ export const jobsRouter = {
             componentId: range.componentId,
           });
         }
+
+        await sqliteDb
+          .update(instances)
+          .set({ lastExtractedDataAt: runStartedAt })
+          .where(eq(instances.id, instanceId));
       }
     }),
 };

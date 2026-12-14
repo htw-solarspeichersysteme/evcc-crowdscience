@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import * as z from "zod";
 
 import { sqliteDb } from "~/db/client";
@@ -6,6 +6,7 @@ import { instances } from "~/db/schema";
 import { env } from "~/env";
 import { buildFluxQuery, queryInflux } from "~/lib/influx-query";
 import { generatePublicName } from "~/lib/publicNameGenerator";
+import { mergeInstanceStats, type InstanceStats } from "./helpers";
 
 type InfluxDbInstance = {
   lastUpdate?: number;
@@ -31,102 +32,94 @@ async function getRecentInfluxDbLastUpdates() {
   return lastUpdates;
 }
 
-type InfluxDbInstanceStats = {
-  pvMaxPowerKw?: number;
-  loadpointMaxPowerKw?: number;
-  siteVersion?: string;
-};
+const STATS_LOOKBACK = "-2d";
 
-async function getInfluxDbInstanceStats() {
-  const stats = new Map<string, InfluxDbInstanceStats>();
+async function getInfluxDbInstanceStats(lookback = STATS_LOOKBACK) {
+  const stats = new Map<string, InstanceStats>();
 
-  const rowSchema = z.union([
-    z
-      .object({
-        result: z.union([
-          z.literal("pv-capacity"),
-          z.literal("pv-capacity-legacy"),
-        ]),
-        _value: z.number(),
-        instance: z.string(),
-      })
-      .transform((row) => ({
-        ...row,
-        // convert to kW
-        _value: row._value / 1000,
-      })),
-    z.object({
-      result: z.literal("loadpoint-capacity"),
-      _value: z.number(),
-      instance: z.string(),
-    }),
-    z.object({
-      result: z.literal("site"),
-      _value: z.string(),
-      instance: z.string(),
-      _measurement: z.literal("site"),
-      _field: z.literal("version"),
-    }),
-  ]);
+  const updateStat = (
+    instanceId: string,
+    updater: (instance: InstanceStats) => void,
+  ) => {
+    const instance = stats.get(instanceId) ?? {};
+    updater(instance);
+    stats.set(instanceId, instance);
+  };
 
-  const query = buildFluxQuery(
-    `
-        from(bucket: {{bucket}})
-          |> range(start: -30d)
-          |> filter(fn: (r) => r["_measurement"] == "site")
-          |> filter(fn: (r) => r["_field"] == "version")
-          |> last()
-          |> yield(name: "site")
-
-        from(bucket: {{bucket}})
-          |> range(start: -365d)
-          |> filter(fn: (r) => r["_measurement"] == "pv")
-          |> filter(fn: (r) => r["_field"] == "power")
-          |> max()
-          |> group(columns: ["instance"])
-          |> sum()
-          |> yield(name: "pv-capacity")
-
-        from(bucket: {{bucket}})
-          |> range(start: -365d)
-          |> filter(fn: (r) => r["_measurement"] == "site")
-          |> filter(fn: (r) => r["_field"] == "pvPower")
-          |> max()
-          |> yield(name: "pv-capacity-legacy")
-
-        from(bucket: {{bucket}})
-          |> range(start: -365d)
-          |> filter(fn: (r) => r["_measurement"] == "loadpoints")
-          |> filter(fn: (r) => r["_field"] == "effectiveMaxCurrent")
-          |> last()
-          |> group(columns: ["instance"])
-          |> sum()
-          |> yield(name: "loadpoint-capacity")
-       `,
-    { bucket: env.INFLUXDB_BUCKET },
+  // Run each short-window query sequentially to keep InfluxDB memory and CPU spikes low.
+  await queryInflux(
+    buildFluxQuery(
+      `from(bucket: {{bucket}})
+        |> range(start: {{lookback}})
+        |> filter(fn: (r) => r["_measurement"] == "site")
+        |> filter(fn: (r) => r["_field"] == "version")
+        |> last()`,
+      { bucket: env.INFLUXDB_BUCKET, lookback },
+    ),
+    z.object({ _value: z.string(), instance: z.string() }),
+    (row) =>
+      updateStat(row.instance, (instance) => {
+        instance.siteVersion = row._value;
+      }),
   );
 
-  await queryInflux(query, rowSchema, (data) => {
-    const instance = stats.get(data.instance) ?? {};
-
-    switch (data.result) {
-      case "pv-capacity":
-      case "pv-capacity-legacy":
+  await queryInflux(
+    buildFluxQuery(
+      `from(bucket: {{bucket}})
+        |> range(start: {{lookback}})
+        |> filter(fn: (r) => r["_measurement"] == "pv")
+        |> filter(fn: (r) => r["_field"] == "power")
+        |> max()
+        |> group(columns: ["instance"])
+        |> sum()`,
+      { bucket: env.INFLUXDB_BUCKET, lookback },
+    ),
+    z.object({ _value: z.number(), instance: z.string() }),
+    (row) =>
+      updateStat(row.instance, (instance) => {
         instance.pvMaxPowerKw = Math.max(
           instance.pvMaxPowerKw ?? 0,
-          data._value,
+          row._value / 1000,
         );
-        break;
-      case "loadpoint-capacity":
-        instance.loadpointMaxPowerKw = data._value;
-        break;
-      case "site":
-        instance.siteVersion = data._value;
-        break;
-    }
+      }),
+  );
 
-    stats.set(data.instance, instance);
-  });
+  await queryInflux(
+    buildFluxQuery(
+      `from(bucket: {{bucket}})
+        |> range(start: {{lookback}})
+        |> filter(fn: (r) => r["_measurement"] == "site")
+        |> filter(fn: (r) => r["_field"] == "pvPower")
+        |> max()`,
+      { bucket: env.INFLUXDB_BUCKET, lookback },
+    ),
+    z.object({ _value: z.number(), instance: z.string() }),
+    (row) =>
+      updateStat(row.instance, (instance) => {
+        instance.pvMaxPowerKw = Math.max(
+          instance.pvMaxPowerKw ?? 0,
+          row._value / 1000,
+        );
+      }),
+  );
+
+  await queryInflux(
+    buildFluxQuery(
+      `from(bucket: {{bucket}})
+        |> range(start: {{lookback}})
+        |> filter(fn: (r) => r["_measurement"] == "loadpoints")
+        |> filter(fn: (r) => r["_field"] == "effectiveMaxCurrent")
+        |> last()
+        |> group(columns: ["instance"])
+        |> sum()`,
+      { bucket: env.INFLUXDB_BUCKET, lookback },
+    ),
+    z.object({ _value: z.number(), instance: z.string() }),
+    (row) =>
+      updateStat(row.instance, (instance) => {
+        instance.loadpointMaxPowerKw = row._value;
+      }),
+  );
 
   return stats;
 }
@@ -224,16 +217,35 @@ export async function enrichInstancesMetadata() {
 }
 
 /**
- * Persist the 365-day PV/loadpoint maxima and the site version, which are too slow to query on page load
+ * Persist recent PV/loadpoint stats and site version into SQLite.
+ * Queries a short window so InfluxDB only reads hot shards, while preserving
+ * historical PV maxima already recorded in SQLite.
  */
 export async function enrichInstancesStats() {
   const stats = await getInfluxDbInstanceStats();
+  if (stats.size === 0) return;
 
-  for (const [id, instanceStats] of stats) {
+  const existingInstances = await sqliteDb.query.instances.findMany({
+    columns: {
+      id: true,
+      pvMaxPowerKw: true,
+      loadpointMaxPowerKw: true,
+      siteVersion: true,
+    },
+    where: inArray(instances.id, Array.from(stats.keys())),
+  });
+
+  for (const existing of existingInstances) {
+    const recent = stats.get(existing.id);
+    if (!recent) continue;
+
+    const merged = mergeInstanceStats(existing, recent);
+    if (Object.keys(merged).length === 0) continue;
+
     await sqliteDb
       .update(instances)
-      .set(instanceStats)
-      .where(eq(instances.id, id));
+      .set(merged)
+      .where(eq(instances.id, existing.id));
   }
 }
 
