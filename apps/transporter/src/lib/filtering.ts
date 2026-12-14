@@ -3,27 +3,32 @@ export function filterTopic(topic: string): boolean {
   const configPrefixes = [
     "site/config",
     "site/database",
-    "site/eebus/",
-    "site/hems/",
-    "site/influx/",
-    "site/messaging/",
-    "site/modbusproxy/",
-    "site/mqtt/",
-    "site/network/",
-    "site/ocpp/",
-    "site/shm/",
-    "site/sponsor/",
-    "site/tariffs/",
-    "site/authProviders/",
+    "site/eebus",
+    "site/hems",
+    "site/influx",
+    "site/messaging",
+    "site/modbusproxy",
+    "site/mqtt",
+    "site/network",
+    "site/ocpp",
+    "site/shm",
+    "site/sponsor",
+    "site/tariffs",
+    "site/authProviders",
     // remote access status, including names of the user's devices
-    "site/remote/",
-    "site/ocppforwarder/",
-    "site/messagingEvents/",
+    "site/remote",
+    "site/ocppforwarder",
+    "site/messagingEvents",
     "site/deviceColors",
-    "site/optimizerChargingStrategies/",
+    "site/optimizerChargingStrategies",
   ];
   const topicSuffix = topic.replace(/^evcc\/[^/]+\//, "");
-  if (configPrefixes.some((prefix) => topicSuffix.startsWith(prefix)))
+  if (
+    configPrefixes.some(
+      (prefix) =>
+        topicSuffix === prefix || topicSuffix.startsWith(`${prefix}/`),
+    )
+  )
     return true;
 
   // commands sent to evcc, not state published by it

@@ -97,6 +97,7 @@ describe("filterTopic", () => {
     const id = "019a4a4f-474e-7000-95fa-abe87e05a515";
 
     test("should filter remote access topics", () => {
+      expect(filterTopic(`evcc/${id}/site/remote`)).toBe(true);
       expect(filterTopic(`evcc/${id}/site/remote/status/lastSeen/iPhone`)).toBe(
         true,
       );
@@ -104,11 +105,19 @@ describe("filterTopic", () => {
     });
 
     test("should filter messaging, ocpp forwarder and color topics", () => {
+      expect(filterTopic(`evcc/${id}/site/messagingEvents`)).toBe(true);
       expect(
         filterTopic(`evcc/${id}/site/messagingEvents/suggestion/msg`),
       ).toBe(true);
+      expect(filterTopic(`evcc/${id}/site/ocppforwarder`)).toBe(true);
       expect(filterTopic(`evcc/${id}/site/ocppforwarder/status`)).toBe(true);
       expect(filterTopic(`evcc/${id}/site/deviceColors`)).toBe(true);
+      expect(filterTopic(`evcc/${id}/site/optimizerChargingStrategies`)).toBe(
+        true,
+      );
+      expect(
+        filterTopic(`evcc/${id}/site/optimizerChargingStrategies/lp1`),
+      ).toBe(true);
     });
 
     test("should filter commands sent to evcc", () => {

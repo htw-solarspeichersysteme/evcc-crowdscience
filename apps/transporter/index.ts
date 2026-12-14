@@ -10,12 +10,13 @@ import {
 } from "~/lib/instance-handler";
 import { InstanceValidator } from "~/lib/instance-validator";
 
-const REWRITE_UNCHANGED_AFTER_MS = 1000 * 60 * 60;
+const REWRITE_UNCHANGED_AFTER_MS = 1000 * 60 * 10;
 const FORGET_INACTIVE_INSTANCES_AFTER_MS = 1000 * 60 * 60 * 24 * 7;
 const FILTER_INSTANCE_IDS = Bun.env.FILTER_INSTANCE_IDS !== "false";
 const UPDATE_DELAY_MS = 1000;
 // stays below Docker's default 10s grace period before SIGKILL
 const SHUTDOWN_TIMEOUT_MS = 9000;
+const UNIX_SECONDS = /^\d+$/;
 
 const failedTopicLogger = new FailedTopicLogger();
 
@@ -89,14 +90,29 @@ mqttClient.on("message", (topic, rawMessage, packet) => {
     if (!instanceValidator.isValid(instanceId)) return;
 
     const instanceTopic = rest.join("/");
-    collectMessage(instanceId, instanceTopic, message);
+    if (instanceTopic === "updated") {
+      const timestamp = message.trim();
+      if (!UNIX_SECONDS.test(timestamp)) {
+        if (!packet.retain) {
+          console.warn(
+            `[mqtt] ignoring invalid updated timestamp for ${instanceId}: ${JSON.stringify(message)}`,
+          );
+        }
+        return;
+      }
 
-    // Retained messages carry the last known value of each topic after a
-    // (re)connect. They are only written with the instance's next live
-    // `updated`, so offline instances don't get points at the current time.
-    if (instanceTopic === "updated" && !packet.retain) {
-      scheduleUpdate(instanceId, message);
+      collectMessage(instanceId, instanceTopic, timestamp);
+
+      // Retained messages carry the last known value of each topic after a
+      // (re)connect. They are only written with the instance's next live
+      // `updated`, so offline instances don't get points at the current time.
+      if (!packet.retain) {
+        scheduleUpdate(instanceId, timestamp);
+      }
+      return;
     }
+
+    collectMessage(instanceId, instanceTopic, message);
   } catch (error) {
     console.error(
       "[mqtt] failed to process message:",
