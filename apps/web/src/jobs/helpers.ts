@@ -1,4 +1,4 @@
-import { max, subDays } from "date-fns";
+import { max, min, subDays } from "date-fns";
 
 export type InstanceStats = {
   pvMaxPowerKw?: number;
@@ -66,4 +66,36 @@ export function computeExtractionStartTime(
   );
 
   return max([fullWindowStart, incrementalStart]);
+}
+
+/**
+ * Compute the next `lastExtractedDataAt` watermark for an instance.
+ *
+ * - Never advances past `earliestOpenSessionStart`, because a session is only
+ *   closed and emitted when the next plug-in resets `chargeDuration`. Without
+ *   holding the watermark back, any idle gap longer than
+ *   `INCREMENTAL_EXTRACTION_OVERLAP_DAYS` would drop the open session's start.
+ * - Caps at `lastReceivedDataAt` when the instance's clock lags behind the
+ *   server clock, so subsequent incremental runs don't skip the instance.
+ */
+export function computeNextExtractionWatermark({
+  runStartedAt,
+  lastReceivedDataAt,
+  earliestOpenSessionStart,
+}: {
+  runStartedAt: Date;
+  lastReceivedDataAt: Date | null;
+  earliestOpenSessionStart: number | null;
+}): Date {
+  const candidates: Date[] = [runStartedAt];
+
+  if (lastReceivedDataAt) {
+    candidates.push(lastReceivedDataAt);
+  }
+
+  if (earliestOpenSessionStart !== null) {
+    candidates.push(new Date(earliestOpenSessionStart));
+  }
+
+  return min(candidates);
 }

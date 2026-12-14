@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 
-import { computeExtractionStartTime, mergeInstanceStats } from "./helpers";
+import {
+  computeExtractionStartTime,
+  computeNextExtractionWatermark,
+  mergeInstanceStats,
+} from "./helpers";
 
 describe("mergeInstanceStats", () => {
   test("should keep higher historical pvMaxPowerKw when recent peak is lower", () => {
@@ -76,5 +80,60 @@ describe("computeExtractionStartTime", () => {
     const start = computeExtractionStartTime(lastExtracted, now, true);
 
     expect(start.toISOString()).toBe("2026-11-14T10:23:00.000Z");
+  });
+});
+
+describe("computeNextExtractionWatermark", () => {
+  const runStartedAt = new Date("2026-12-14T10:23:00.000Z");
+
+  test("should hold watermark at earliest open session start across multi-day gaps", () => {
+    const mondayStart = new Date("2026-12-10T18:00:00.000Z");
+    const watermark = computeNextExtractionWatermark({
+      runStartedAt,
+      lastReceivedDataAt: new Date("2026-12-14T10:22:00.000Z"),
+      earliestOpenSessionStart: mondayStart.getTime(),
+    });
+
+    expect(watermark.toISOString()).toBe(mondayStart.toISOString());
+    // Next scan starts 2 days before the open session start, preserving both
+    // the pre-drop baseline and the opening drop until the next plug-in.
+    const nextScanStart = computeExtractionStartTime(
+      watermark,
+      new Date("2026-12-15T18:23:00.000Z"),
+      true,
+    );
+    expect(nextScanStart.toISOString()).toBe("2026-12-08T18:00:00.000Z");
+  });
+
+  test("should cap watermark at lastReceivedDataAt when instance clock lags behind server", () => {
+    const laggedDataAt = new Date("2026-12-14T08:00:00.000Z");
+    const watermark = computeNextExtractionWatermark({
+      runStartedAt,
+      lastReceivedDataAt: laggedDataAt,
+      earliestOpenSessionStart: null,
+    });
+
+    expect(watermark.toISOString()).toBe(laggedDataAt.toISOString());
+  });
+
+  test("should cap watermark at runStartedAt when instance clock is ahead of server", () => {
+    const aheadDataAt = new Date("2026-12-14T12:00:00.000Z");
+    const watermark = computeNextExtractionWatermark({
+      runStartedAt,
+      lastReceivedDataAt: aheadDataAt,
+      earliestOpenSessionStart: null,
+    });
+
+    expect(watermark.toISOString()).toBe(runStartedAt.toISOString());
+  });
+
+  test("should fall back to runStartedAt when no open session and no lastReceivedDataAt", () => {
+    const watermark = computeNextExtractionWatermark({
+      runStartedAt,
+      lastReceivedDataAt: null,
+      earliestOpenSessionStart: null,
+    });
+
+    expect(watermark.toISOString()).toBe(runStartedAt.toISOString());
   });
 });

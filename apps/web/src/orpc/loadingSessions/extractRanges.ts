@@ -5,8 +5,10 @@ import { env } from "~/env";
 import { timeRangeInputSchema } from "~/lib/globalSchemas";
 import { buildFluxQuery, queryInflux } from "~/lib/influx-query";
 import { authedProcedure } from "../middleware";
-import type { ExtractedSessionRange } from "./types";
-import { extractedSessionRangeSchema } from "./types";
+import {
+  extractedSessionRangeSchema,
+  type ExtractedSessionRange,
+} from "./types";
 
 export const interestingSessionFields = {
   max: [
@@ -33,6 +35,106 @@ export const interestingSessionFields = {
   first: ["vehicleSoc", "vehicleRange", "vehicleLimitSoc"],
 } as const;
 
+export type ScanSessionRangesResult = {
+  ranges: ExtractedSessionRange[];
+  /** Earliest startTime (ms) of any session still open at the end of the window, or null. */
+  earliestOpenSessionStart: number | null;
+};
+
+export async function scanSessionRanges(input: {
+  instanceId: string;
+  timeRange: { start: Date; end: Date };
+}): Promise<ScanSessionRangesResult> {
+  const rowSchema = z.object({
+    _value: z.number(),
+    _time: z.coerce.date(),
+    componentId: z.string(),
+  });
+
+  const query = buildFluxQuery(
+    `from(bucket: {{bucket}})
+        |> range(start: {{start}}, stop: {{end}})
+        |> filter(fn: (r) => r["_measurement"] == "loadpoints")
+        |> filter(fn: (r) => r["_field"] == "chargeDuration")
+        |> filter(fn: (r) => r["instance"] == {{instanceId}})
+        |> yield(name: "chargeDuration")`,
+    {
+      bucket: env.INFLUXDB_BUCKET,
+      start: input.timeRange.start,
+      end: input.timeRange.end,
+      instanceId: input.instanceId,
+    },
+  );
+
+  const extractedSessionRanges: ExtractedSessionRange[] = [];
+
+  const results = new Map<
+    string,
+    {
+      startTime?: number;
+      endTime?: number;
+      duration: number;
+    }
+  >();
+
+  await queryInflux(query, rowSchema, (row) => {
+    const activeSession = results.get(row.componentId);
+
+    if (!activeSession) {
+      results.set(row.componentId, {
+        duration: row._value,
+      });
+
+      return;
+    }
+
+    if (row._value < activeSession.duration) {
+      if (activeSession.startTime && activeSession.endTime) {
+        extractedSessionRanges.push({
+          componentId: row.componentId,
+          startTime: activeSession.startTime,
+          endTime: activeSession.endTime,
+          instanceId: input.instanceId,
+        });
+        results.delete(row.componentId);
+      }
+
+      if (row._value < 300) {
+        results.set(row.componentId, {
+          duration: row._value,
+          startTime: subSeconds(row._time, row._value).getTime(),
+          endTime: row._time.getTime(),
+        });
+        return;
+      }
+    }
+
+    if (row._value > activeSession.duration) {
+      activeSession.duration = row._value;
+      activeSession.endTime = row._time.getTime();
+      return;
+    }
+  });
+
+  let earliestOpenSessionStart: number | null = null;
+  for (const session of results.values()) {
+    if (session.startTime === undefined) continue;
+    if (
+      earliestOpenSessionStart === null ||
+      session.startTime < earliestOpenSessionStart
+    ) {
+      earliestOpenSessionStart = session.startTime;
+    }
+  }
+
+  return {
+    ranges: extractedSessionRanges.filter(
+      (r) => differenceInMinutes(r.endTime, r.startTime) >= 5,
+    ),
+    earliestOpenSessionStart,
+  };
+}
+
 export const extractSessionRanges = authedProcedure
   .route({
     tags: ["Loading Sessions"],
@@ -57,79 +159,7 @@ export const extractSessionRanges = authedProcedure
   )
   .output(z.array(extractedSessionRangeSchema))
   .handler(async ({ input }) => {
-    const rowSchema = z.object({
-      _value: z.number(),
-      _time: z.coerce.date(),
-      componentId: z.string(),
-    });
-
-    const query = buildFluxQuery(
-      `from(bucket: {{bucket}})
-        |> range(start: {{start}}, stop: {{end}})
-        |> filter(fn: (r) => r["_measurement"] == "loadpoints")
-        |> filter(fn: (r) => r["_field"] == "chargeDuration")
-        |> filter(fn: (r) => r["instance"] == {{instanceId}})
-        |> yield(name: "chargeDuration")`,
-      {
-        bucket: env.INFLUXDB_BUCKET,
-        start: input.timeRange.start,
-        end: input.timeRange.end,
-        instanceId: input.instanceId,
-      },
-    );
-
-    const extractedSessionRanges: ExtractedSessionRange[] = [];
-
-    const results = new Map<
-      string,
-      {
-        startTime?: number;
-        endTime?: number;
-        duration: number;
-      }
-    >();
-
-    await queryInflux(query, rowSchema, (row) => {
-      const activeSession = results.get(row.componentId);
-
-      if (!activeSession) {
-        results.set(row.componentId, {
-          duration: row._value,
-        });
-
-        return;
-      }
-
-      if (row._value < activeSession.duration) {
-        if (activeSession.startTime && activeSession.endTime) {
-          extractedSessionRanges.push({
-            componentId: row.componentId,
-            startTime: activeSession.startTime,
-            endTime: activeSession.endTime,
-            instanceId: input.instanceId,
-          });
-          results.delete(row.componentId);
-        }
-
-        if (row._value < 300) {
-          results.set(row.componentId, {
-            duration: row._value,
-            startTime: subSeconds(row._time, row._value).getTime(),
-            endTime: row._time.getTime(),
-          });
-          return;
-        }
-      }
-
-      if (row._value > activeSession.duration) {
-        activeSession.duration = row._value;
-        activeSession.endTime = row._time.getTime();
-        return;
-      }
-    });
-
-    return extractedSessionRanges.filter(
-      (r) => differenceInMinutes(r.endTime, r.startTime) >= 5,
-    );
+    const { ranges } = await scanSessionRanges(input);
+    return ranges;
   })
   .callable({ context: { internal: true, session: {} } });

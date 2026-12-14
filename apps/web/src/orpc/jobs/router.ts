@@ -6,8 +6,10 @@ import { sqliteDb } from "~/db/client";
 import { extractedLoadingSessions, instances } from "~/db/schema";
 import {
   computeExtractionStartTime,
+  computeNextExtractionWatermark,
   FULL_EXTRACTION_LOOKBACK_DAYS,
 } from "~/jobs/helpers";
+import { scanSessionRanges } from "../loadingSessions/extractRanges";
 import { generateSessionRangeHash } from "../loadingSessions/helpers";
 import { loadingSessionsRouter } from "../loadingSessions/router";
 import type { ExtractedSessionRange } from "../loadingSessions/types";
@@ -66,7 +68,11 @@ export const jobsRouter = {
       }
 
       const targetInstances = await sqliteDb.query.instances.findMany({
-        columns: { id: true, lastExtractedDataAt: true },
+        columns: {
+          id: true,
+          lastExtractedDataAt: true,
+          lastReceivedDataAt: true,
+        },
         where: and(...conditions),
       });
 
@@ -92,12 +98,12 @@ export const jobsRouter = {
           input.incremental,
         );
 
-        const extractedRanges =
-          await loadingSessionsRouter.extractSessionRanges({
+        const { ranges: extractedRanges, earliestOpenSessionStart } =
+          await scanSessionRanges({
             instanceId,
             timeRange: {
-              start: startTime.getTime(),
-              end: runStartedAt.getTime(),
+              start: startTime,
+              end: runStartedAt,
             },
           });
 
@@ -131,9 +137,15 @@ export const jobsRouter = {
           });
         }
 
+        const nextWatermark = computeNextExtractionWatermark({
+          runStartedAt,
+          lastReceivedDataAt: instance.lastReceivedDataAt,
+          earliestOpenSessionStart,
+        });
+
         await sqliteDb
           .update(instances)
-          .set({ lastExtractedDataAt: runStartedAt })
+          .set({ lastExtractedDataAt: nextWatermark })
           .where(eq(instances.id, instanceId));
       }
     }),
